@@ -174,6 +174,14 @@ function pickBrand(p) {
   return (b && b[LANG]) || null;
 }
 
+/** SelfPoint category: department (broad) then family (specific). */
+function pickCategory(p) {
+  if (!p) return null;
+  if (p.department && p.department.name) return p.department.name;
+  const f = p.family && p.family.names && p.family.names[LANG];
+  return (f && f.name) || null;
+}
+
 function pickSize(p) {
   if (!p) return null;
   const uom = p.unitOfMeasure && p.unitOfMeasure.names && p.unitOfMeasure.names[LANG];
@@ -234,6 +242,7 @@ function normalize(store, retailerData, branchData, specialsData) {
       brand: pickBrand(bp) || pickBrand(rp),
       size: pickSize(bp) || pickSize(rp),
       barcode: (rp && (rp.barcode || rp.localBarcode)) || null,
+      category: pickCategory(rp) || pickCategory(bp),
       regularPrice,
       salePrice,
       isOnSale: salePrice != null && (regularPrice == null || salePrice < regularPrice),
@@ -284,8 +293,42 @@ function parseMoney(s) {
   return isNaN(n) ? null : n;
 }
 
+// Landau's category tree (id -> readable name), fetched once and cached.
+const catMaps = new Map(); // host -> { map, at }
+async function getMycloudgrocerCatMap(host) {
+  const cached = catMaps.get(host);
+  if (cached && Date.now() - cached.at < 6 * 3600 * 1000) return cached.map;
+  const map = {};
+  try {
+    const r = await fetch(
+      `https://${host}/api/AjaxFilter/GetCategoryTreeJSON?filterMode=00000000`,
+      { headers: { Accept: 'application/json', 'User-Agent': USER_AGENT } }
+    );
+    const tree = await r.json();
+    (function walk(nodes) {
+      for (const n of nodes || []) {
+        if (n && n.Id != null) map[n.Id] = n.N;
+        if (n && n.List) walk(n.List);
+      }
+    })(Array.isArray(tree) ? tree : []);
+  } catch (_) { /* leave empty on failure */ }
+  catMaps.set(host, { map, at: Date.now() });
+  return map;
+}
+
+/** Readable category from a mycloudgrocer product: top-level of the Cat path. */
+function mycloudgrocerCategory(p, catMap) {
+  if (p.Cat) {
+    const m = String(p.Cat).match(/c\/(\d+)-/); // first (top-level) id
+    if (m && catMap[m[1]]) return catMap[m[1]];
+  }
+  if (p.CatId != null && catMap[p.CatId]) return catMap[p.CatId];
+  return null;
+}
+
 async function runSearchMycloudgrocer(store, query, size) {
   const cfg = STORES[store];
+  const catMap = await getMycloudgrocerCatMap(cfg.host);
   const url =
     `https://${cfg.host}/api/AjaxFilter/JsonProductsList` +
     `?pageNumber=1&q=${encodeURIComponent(query)}&filterMode=00000000`;
@@ -332,6 +375,7 @@ async function runSearchMycloudgrocer(store, query, size) {
       brand: null, // mycloudgrocer bakes brand into the name
       size: null, // and size too
       barcode: p.SKU ? String(p.SKU) : null,
+      category: mycloudgrocerCategory(p, catMap),
       regularPrice: regularPrice != null ? regularPrice : parseMoney(p.P),
       salePrice,
       isOnSale: salePrice != null,
