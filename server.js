@@ -41,7 +41,7 @@ const APP_ID = 4; // web storefront
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MAX_ATTEMPTS = 3;
 
-async function fetchViaUnblocker(targetUrl, attempt = 0) {
+async function fetchViaUnblocker(targetUrl, maxAttempts = MAX_ATTEMPTS, attempt = 0) {
   const u = new URL(SCRAPINGBEE_ENDPOINT);
   u.searchParams.set('api_key', SCRAPINGBEE_API_KEY);
   u.searchParams.set('url', targetUrl);
@@ -62,9 +62,9 @@ async function fetchViaUnblocker(targetUrl, attempt = 0) {
   }
 
   // Transient ScrapingBee errors (500/429) and parse failures: retry with backoff.
-  if (attempt < MAX_ATTEMPTS - 1) {
+  if (attempt < maxAttempts - 1) {
     await sleep(1500 * (attempt + 1));
-    return fetchViaUnblocker(targetUrl, attempt + 1);
+    return fetchViaUnblocker(targetUrl, maxAttempts, attempt + 1);
   }
   const err = new Error(`unblocker status ${status}: ${text.slice(0, 200)}`);
   err.status = status || 502;
@@ -228,11 +228,12 @@ async function runSearch(store, query, size) {
   const cfg = STORES[store];
   const { retailer, branch, specials } = buildUrls(cfg, query, size);
 
-  // Retailer (barcode) and branch (price) are required; specials are best-effort.
+  // Retailer (barcode) and branch (price) are required and get full retries.
+  // Specials (sale prices) are best-effort: one attempt, never block the result.
   const [retailerData, branchData, specialsResult] = await Promise.all([
     fetchViaUnblocker(retailer),
     fetchViaUnblocker(branch),
-    fetchViaUnblocker(specials).catch(() => ({ specials: [] })),
+    fetchViaUnblocker(specials, 1).catch(() => ({ specials: [] })),
   ]);
 
   return normalize(store, retailerData, branchData, specialsResult);
