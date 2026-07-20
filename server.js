@@ -38,22 +38,37 @@ const APP_ID = 4; // web storefront
  * (premium_proxy). The rendered "page" for a JSON endpoint is the JSON,
  * sometimes wrapped in <pre>…</pre>, so we recover it defensively.
  */
-async function fetchViaUnblocker(targetUrl) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MAX_ATTEMPTS = 3;
+
+async function fetchViaUnblocker(targetUrl, attempt = 0) {
   const u = new URL(SCRAPINGBEE_ENDPOINT);
   u.searchParams.set('api_key', SCRAPINGBEE_API_KEY);
   u.searchParams.set('url', targetUrl);
   u.searchParams.set('render_js', 'true');
   u.searchParams.set('premium_proxy', 'true');
   u.searchParams.set('country_code', 'us');
+  u.searchParams.set('block_resources', 'false');
 
-  const r = await fetch(u.toString(), { headers: { Accept: 'application/json,text/html' } });
-  const text = await r.text();
-  if (r.status !== 200) {
-    const err = new Error(`unblocker status ${r.status}: ${text.slice(0, 200)}`);
-    err.status = r.status;
-    throw err;
+  let text = '';
+  let status = 0;
+  try {
+    const r = await fetch(u.toString(), { headers: { Accept: 'application/json,text/html' } });
+    status = r.status;
+    text = await r.text();
+    if (status === 200) return extractJson(text);
+  } catch (e) {
+    text = String((e && e.message) || e);
   }
-  return extractJson(text);
+
+  // Transient ScrapingBee errors (500/429) and parse failures: retry with backoff.
+  if (attempt < MAX_ATTEMPTS - 1) {
+    await sleep(1500 * (attempt + 1));
+    return fetchViaUnblocker(targetUrl, attempt + 1);
+  }
+  const err = new Error(`unblocker status ${status}: ${text.slice(0, 200)}`);
+  err.status = status || 502;
+  throw err;
 }
 
 function decodeEntities(s) {
