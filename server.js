@@ -262,6 +262,56 @@ app.use((req, res, next) => {
   next();
 });
 
+// Temporary diagnostics: fetch each upstream URL once (no retries) and report
+// exactly what ScrapingBee returned for each. Remove once debugging is done.
+app.get('/debug', async (req, res) => {
+  const store = String(req.query.store || '').toLowerCase();
+  const query = String(req.query.query || 'milk').trim();
+  if (!STORES[store]) {
+    return res.status(400).json({ error: `unknown store '${store}'` });
+  }
+  const cfg = STORES[store];
+  const urls = buildUrls(cfg, query, 2);
+  const out = {};
+  for (const [name, target] of Object.entries(urls)) {
+    const bee = new URL(SCRAPINGBEE_ENDPOINT);
+    bee.searchParams.set('api_key', SCRAPINGBEE_API_KEY);
+    bee.searchParams.set('url', target);
+    bee.searchParams.set('render_js', 'true');
+    bee.searchParams.set('premium_proxy', 'true');
+    bee.searchParams.set('country_code', 'us');
+    bee.searchParams.set('block_resources', 'false');
+    const t0 = Date.now();
+    try {
+      const r = await fetch(bee.toString());
+      const text = await r.text();
+      let total = null;
+      let count = null;
+      let parseError = null;
+      try {
+        const j = extractJson(text);
+        total = j.total;
+        count = (j.products || j.specials || []).length;
+      } catch (e) {
+        parseError = String((e && e.message) || e);
+      }
+      out[name] = {
+        target,
+        status: r.status,
+        ms: Date.now() - t0,
+        parsedOk: parseError == null,
+        total,
+        count,
+        parseError,
+        bodyHead: text.slice(0, 250),
+      };
+    } catch (e) {
+      out[name] = { target, error: String((e && e.message) || e), ms: Date.now() - t0 };
+    }
+  }
+  res.json(out);
+});
+
 app.get('/search', async (req, res) => {
   const store = String(req.query.store || '').toLowerCase();
   const query = String(req.query.query || '').trim();
