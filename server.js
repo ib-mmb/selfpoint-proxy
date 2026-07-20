@@ -321,9 +321,9 @@ async function runSearchMycloudgrocer(store, query, size) {
 
     let imageUrl = null;
     if (p.iU) {
-      imageUrl = /^https?:\/\//.test(p.iU)
-        ? p.iU
-        : `https://${cfg.host}${p.iU.startsWith('/') ? '' : '/'}${p.iU}`;
+      if (/^https?:\/\//.test(p.iU)) imageUrl = p.iU;
+      else if (p.iU.includes('/')) imageUrl = `https://${cfg.host}${p.iU.startsWith('/') ? '' : '/'}${p.iU}`;
+      else imageUrl = `https://${cfg.host}/api/content/images/thumbs/${p.iU}`; // bare filename
     }
 
     return {
@@ -335,7 +335,7 @@ async function runSearchMycloudgrocer(store, query, size) {
       regularPrice: regularPrice != null ? regularPrice : parseMoney(p.P),
       salePrice,
       isOnSale: salePrice != null,
-      isOutOfStock: !!p.IsHidden,
+      isOutOfStock: p.iS === false || p.StcQ === 0, // in-stock flag / stock qty; default available
       aisleName: null,
       imageUrl,
       productUrl: `https://${cfg.host}/product/${p.Id}`,
