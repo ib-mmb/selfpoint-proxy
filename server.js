@@ -24,6 +24,7 @@ const SCRAPERAPI_ENDPOINT = 'https://api.scraperapi.com/';
 const STORES = {
   shlomies: { host: 'www.shlomies.com', retailerId: 1180, branchId: 1355 },
   refresh: { host: 'www.refreshsupermarket.com', retailerId: 1336, branchId: 1990 },
+  gesheft: { host: 'www.gesheftkosher.com', retailerId: 1574, branchId: 3450 },
 };
 
 const LANG = 2; // languageId 2 = English
