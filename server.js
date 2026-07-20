@@ -41,7 +41,8 @@ const APP_ID = 4; // web storefront
  * it defensively.
  */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const MAX_ATTEMPTS = 3;
+// Keep total time under the caller's (Base44) function timeout. Configurable.
+const MAX_ATTEMPTS = Math.max(1, parseInt(process.env.MAX_ATTEMPTS || '2', 10));
 
 // SCRAPERAPI_TIER: "ultra" (default) | "premium" | "free".
 // "free" omits the premium proxy flags (needed on ScraperAPI's free plan,
