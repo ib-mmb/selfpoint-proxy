@@ -43,12 +43,18 @@ const APP_ID = 4; // web storefront
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MAX_ATTEMPTS = 3;
 
+// SCRAPERAPI_TIER: "ultra" (default) | "premium" | "free".
+// "free" omits the premium proxy flags (needed on ScraperAPI's free plan,
+// though datacenter IPs may not beat hard Cloudflare).
+const SCRAPERAPI_TIER = (process.env.SCRAPERAPI_TIER || 'ultra').toLowerCase();
+
 function scraperApiUrl(targetUrl) {
   const u = new URL(SCRAPERAPI_ENDPOINT);
   u.searchParams.set('api_key', SCRAPERAPI_API_KEY);
   u.searchParams.set('url', targetUrl);
   u.searchParams.set('render', 'true');
-  u.searchParams.set('ultra_premium', 'true'); // strongest anti-bot for Cloudflare
+  if (SCRAPERAPI_TIER === 'ultra') u.searchParams.set('ultra_premium', 'true');
+  else if (SCRAPERAPI_TIER === 'premium') u.searchParams.set('premium', 'true');
   u.searchParams.set('country_code', 'us');
   return u.toString();
 }
