@@ -21,10 +21,17 @@ const PROXY_API_KEY = process.env.PROXY_API_KEY || '';
 const SCRAPERAPI_API_KEY = process.env.SCRAPERAPI_API_KEY || process.env.SCRAPINGBEE_API_KEY || '';
 const SCRAPERAPI_ENDPOINT = 'https://api.scraperapi.com/';
 
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
+
 const STORES = {
-  shlomies: { host: 'www.shlomies.com', retailerId: 1180, branchId: 1355 },
-  refresh: { host: 'www.refreshsupermarket.com', retailerId: 1336, branchId: 1990 },
-  gesheft: { host: 'www.gesheftkosher.com', retailerId: 1574, branchId: 3450 },
+  // SelfPoint / Stor.ai stores (behind Cloudflare, fetched via ScraperAPI).
+  shlomies: { host: 'www.shlomies.com', retailerId: 1180, branchId: 1355, platform: 'selfpoint' },
+  refresh: { host: 'www.refreshsupermarket.com', retailerId: 1336, branchId: 1990, platform: 'selfpoint' },
+  gesheft: { host: 'www.gesheftkosher.com', retailerId: 1574, branchId: 3450, platform: 'selfpoint' },
+  // Landau's runs on mycloudgrocer (no Cloudflare) — fetched directly, fast.
+  landaus: { host: 'landauskj.com', platform: 'mycloudgrocer' },
 };
 
 const LANG = 2; // languageId 2 = English
@@ -198,6 +205,7 @@ function specialPrice(special) {
 }
 
 function normalize(store, retailerData, branchData, specialsData) {
+  const host = (STORES[store] && STORES[store].host) || '';
   const retailerById = new Map();
   for (const p of (retailerData && retailerData.products) || []) {
     retailerById.set(p.id, p);
@@ -232,6 +240,7 @@ function normalize(store, retailerData, branchData, specialsData) {
       isOutOfStock: !!branch.isOutOfStock,
       aisleName: branch.aisleName || null,
       imageUrl: pickImage(bp) || pickImage(rp),
+      productUrl: host ? `https://${host}/?catalogProduct=${bp.id}` : null,
     };
   });
 
@@ -249,6 +258,8 @@ function normalize(store, retailerData, branchData, specialsData) {
 
 async function runSearch(store, query, size) {
   const cfg = STORES[store];
+  if (cfg.platform === 'mycloudgrocer') return runSearchMycloudgrocer(store, query, size);
+
   const { retailer, branch, specials } = buildUrls(cfg, query, size);
 
   // Retailer (barcode) and branch (price) are required and get full retries.
@@ -260,6 +271,78 @@ async function runSearch(store, query, size) {
   ]);
 
   return normalize(store, retailerData, branchData, specialsResult);
+}
+
+// ---------------------------------------------------------------------------
+// mycloudgrocer adapter (Landau's) — not behind Cloudflare, fetched directly.
+// ---------------------------------------------------------------------------
+
+function parseMoney(s) {
+  if (typeof s === 'number') return s;
+  if (!s) return null;
+  const n = parseFloat(String(s).replace(/[^0-9.]/g, ''));
+  return isNaN(n) ? null : n;
+}
+
+async function runSearchMycloudgrocer(store, query, size) {
+  const cfg = STORES[store];
+  const url =
+    `https://${cfg.host}/api/AjaxFilter/JsonProductsList` +
+    `?pageNumber=1&q=${encodeURIComponent(query)}&filterMode=00000000`;
+
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'User-Agent': USER_AGENT,
+    },
+    body: '{}',
+  });
+  if (r.status !== 200) {
+    const err = new Error(`mycloudgrocer status ${r.status}`);
+    err.status = r.status === 403 || r.status === 429 ? 502 : 500;
+    throw err;
+  }
+  const j = await r.json();
+  let pj = j.productsJson;
+  if (typeof pj === 'string') {
+    try { pj = JSON.parse(pj); } catch (_) { pj = []; }
+  }
+  const arr = Array.isArray(pj) ? pj : [];
+
+  const products = arr.slice(0, size).map((p) => {
+    const regularPrice = parseMoney(p.O) || parseMoney(p.P); // O = original when on sale
+    let salePrice = null;
+    if (p.SP === true || (typeof p.SPR === 'number' && p.SPR > 0)) {
+      salePrice = p.SPR > 0 ? p.SPR : parseMoney(p.P);
+    }
+    if (salePrice != null && regularPrice != null && salePrice >= regularPrice) salePrice = null;
+
+    let imageUrl = null;
+    if (p.iU) {
+      imageUrl = /^https?:\/\//.test(p.iU)
+        ? p.iU
+        : `https://${cfg.host}${p.iU.startsWith('/') ? '' : '/'}${p.iU}`;
+    }
+
+    return {
+      storeProductId: p.Id,
+      name: p.N || null,
+      brand: null, // mycloudgrocer bakes brand into the name
+      size: null, // and size too
+      barcode: p.SKU ? String(p.SKU) : null,
+      regularPrice: regularPrice != null ? regularPrice : parseMoney(p.P),
+      salePrice,
+      isOnSale: salePrice != null,
+      isOutOfStock: !!p.IsHidden,
+      aisleName: null,
+      imageUrl,
+      productUrl: `https://${cfg.host}/product/${p.Id}`,
+    };
+  });
+
+  return { store, total: j.productsCount != null ? j.productsCount : products.length, products };
 }
 
 // ---------------------------------------------------------------------------
