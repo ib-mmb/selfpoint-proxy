@@ -12,7 +12,7 @@
     "postinstall": "playwright install chromium"
   },
   "dependencies": {
-    "express": "^4.22.2",
-    "playwright": "^1.47.0"
+    "express": "4.21.2",
+    "playwright": "1.47.0"
   }
 }
