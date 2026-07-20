@@ -412,12 +412,50 @@ app.get('/debug', async (req, res) => {
   res.json(out);
 });
 
+// Server-side result cache. The slow SelfPoint fetches often exceed the
+// caller's (Base44) timeout, but the fetch keeps running here and caches the
+// result — so the NEXT identical request returns instantly and succeeds.
+const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const resultCache = new Map(); // key -> { t, data }
+const inflight = new Map(); // key -> Promise (shared so one fetch serves many)
+
+function cacheKey(store, query, size) {
+  return `${store}|${query.toLowerCase()}|${size}`;
+}
+
+/** Run (or reuse an in-flight) search and cache the result on completion. */
+function getSearch(store, query, size) {
+  const key = cacheKey(store, query, size);
+  const cached = resultCache.get(key);
+  if (cached && Date.now() - cached.t < CACHE_TTL_MS) {
+    return Promise.resolve(cached.data);
+  }
+  let p = inflight.get(key);
+  if (!p) {
+    // NB: this promise runs to completion (and caches) even if the HTTP
+    // response is abandoned by a client timeout.
+    p = runSearch(store, query, size)
+      .then((data) => {
+        resultCache.set(key, { t: Date.now(), data });
+        inflight.delete(key);
+        return data;
+      })
+      .catch((e) => {
+        inflight.delete(key);
+        throw e;
+      });
+    inflight.set(key, p);
+  }
+  return p;
+}
+
 app.get('/search', async (req, res) => {
   const store = String(req.query.store || '').toLowerCase();
   const query = String(req.query.query || '').trim();
   let size = parseInt(req.query.size, 10);
   if (!Number.isFinite(size) || size <= 0) size = 32;
   if (size > 200) size = 200;
+  const noCache = req.query.fresh === '1' || req.query.nocache === '1';
 
   if (!STORES[store]) {
     return res
@@ -428,13 +466,30 @@ app.get('/search', async (req, res) => {
     return res.status(400).json({ error: "missing required 'query' param" });
   }
 
+  if (noCache) resultCache.delete(cacheKey(store, query, size));
+
   try {
-    const data = await runSearch(store, query, size);
+    const data = await getSearch(store, query, size);
     res.json(data);
   } catch (err) {
     const code = err && err.status ? 502 : 500;
     res.status(code).json({ error: (err && err.message) || 'proxy error' });
   }
+});
+
+// Warm the cache without waiting for the full result — returns immediately.
+// Base44 can call this first, then call /search shortly after for a fast hit.
+app.get('/warm', (req, res) => {
+  const store = String(req.query.store || '').toLowerCase();
+  const query = String(req.query.query || '').trim();
+  let size = parseInt(req.query.size, 10);
+  if (!Number.isFinite(size) || size <= 0) size = 32;
+  if (size > 200) size = 200;
+  if (!STORES[store] || !query) {
+    return res.status(400).json({ error: 'store and query required' });
+  }
+  getSearch(store, query, size).catch(() => {}); // fire and forget
+  res.json({ warming: true, store, query });
 });
 
 if (require.main === module) {
