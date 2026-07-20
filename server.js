@@ -5,7 +5,7 @@
  *
  * Instead of driving a headless browser (which Cloudflare blocks from
  * datacenter IPs), this forwards each SelfPoint /v2 API call through a
- * managed unblocker (ScrapingBee) that uses residential IPs and solves the
+ * managed unblocker (ScraperAPI) that uses residential IPs and solves the
  * Cloudflare challenge, then returns a single normalized product feed.
  */
 
@@ -17,13 +17,13 @@ const express = require('express');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const PROXY_API_KEY = process.env.PROXY_API_KEY || '';
-const SCRAPINGBEE_API_KEY = process.env.SCRAPINGBEE_API_KEY || '';
-const SCRAPINGBEE_ENDPOINT = 'https://app.scrapingbee.com/api/v1/';
+// ScraperAPI credentials (accepts SCRAPERAPI_API_KEY; falls back to legacy name).
+const SCRAPERAPI_API_KEY = process.env.SCRAPERAPI_API_KEY || process.env.SCRAPINGBEE_API_KEY || '';
+const SCRAPERAPI_ENDPOINT = 'https://api.scraperapi.com/';
 
 const STORES = {
-  shlomies: { host: 'www.shlomies.com', retailerId: 1180, branchId: 1355, stealth: false },
-  // Refresh is harder for the unblocker, so use ScrapingBee's stealth mode.
-  refresh: { host: 'www.refreshsupermarket.com', retailerId: 1336, branchId: 1990, stealth: true },
+  shlomies: { host: 'www.shlomies.com', retailerId: 1180, branchId: 1355 },
+  refresh: { host: 'www.refreshsupermarket.com', retailerId: 1336, branchId: 1990 },
 };
 
 const LANG = 2; // languageId 2 = English
@@ -34,30 +34,34 @@ const APP_ID = 4; // web storefront
 // ---------------------------------------------------------------------------
 
 /**
- * Fetch a SelfPoint API URL through ScrapingBee and return parsed JSON.
- * ScrapingBee solves Cloudflare (render_js) from a residential IP
- * (premium_proxy). The rendered "page" for a JSON endpoint is the JSON,
- * sometimes wrapped in <pre>…</pre>, so we recover it defensively.
+ * Fetch a SelfPoint API URL through ScraperAPI and return parsed JSON.
+ * ScraperAPI solves Cloudflare (render=true) from residential IPs
+ * (ultra_premium=true — its strongest anti-bot mode). The response for a
+ * JSON endpoint is the JSON, sometimes wrapped in <pre>…</pre>, so we recover
+ * it defensively.
  */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MAX_ATTEMPTS = 3;
 
-async function fetchViaUnblocker(targetUrl, opts = {}, attempt = 0) {
-  const { maxAttempts = MAX_ATTEMPTS, stealth = false } = opts;
-  const u = new URL(SCRAPINGBEE_ENDPOINT);
-  u.searchParams.set('api_key', SCRAPINGBEE_API_KEY);
+function scraperApiUrl(targetUrl) {
+  const u = new URL(SCRAPERAPI_ENDPOINT);
+  u.searchParams.set('api_key', SCRAPERAPI_API_KEY);
   u.searchParams.set('url', targetUrl);
-  u.searchParams.set('render_js', 'true');
-  // stealth_proxy = ScrapingBee's strongest anti-bot mode (more reliable on
-  // hard Cloudflare, higher credit cost). premium_proxy = residential IPs.
-  u.searchParams.set(stealth ? 'stealth_proxy' : 'premium_proxy', 'true');
+  u.searchParams.set('render', 'true');
+  u.searchParams.set('ultra_premium', 'true'); // strongest anti-bot for Cloudflare
   u.searchParams.set('country_code', 'us');
-  u.searchParams.set('block_resources', 'false');
+  return u.toString();
+}
+
+async function fetchViaUnblocker(targetUrl, opts = {}, attempt = 0) {
+  const { maxAttempts = MAX_ATTEMPTS } = opts;
 
   let text = '';
   let status = 0;
   try {
-    const r = await fetch(u.toString(), { headers: { Accept: 'application/json,text/html' } });
+    const r = await fetch(scraperApiUrl(targetUrl), {
+      headers: { Accept: 'application/json,text/html' },
+    });
     status = r.status;
     text = await r.text();
     if (status === 200) return extractJson(text);
@@ -65,7 +69,14 @@ async function fetchViaUnblocker(targetUrl, opts = {}, attempt = 0) {
     text = String((e && e.message) || e);
   }
 
-  // Transient ScrapingBee errors (500/429) and parse failures: retry with backoff.
+  // 401 = out of credits / bad key: don't retry, surface immediately.
+  if (status === 401) {
+    const err = new Error(`unblocker status 401: ${text.slice(0, 200)}`);
+    err.status = 401;
+    throw err;
+  }
+
+  // Transient errors (500/429) and parse failures: retry with backoff.
   if (attempt < maxAttempts - 1) {
     await sleep(1500 * (attempt + 1));
     return fetchViaUnblocker(targetUrl, opts, attempt + 1);
@@ -234,11 +245,10 @@ async function runSearch(store, query, size) {
 
   // Retailer (barcode) and branch (price) are required and get full retries.
   // Specials (sale prices) are best-effort: one attempt, never block the result.
-  const stealth = !!cfg.stealth;
   const [retailerData, branchData, specialsResult] = await Promise.all([
-    fetchViaUnblocker(retailer, { maxAttempts: MAX_ATTEMPTS, stealth }),
-    fetchViaUnblocker(branch, { maxAttempts: MAX_ATTEMPTS, stealth }),
-    fetchViaUnblocker(specials, { maxAttempts: 1, stealth }).catch(() => ({ specials: [] })),
+    fetchViaUnblocker(retailer, { maxAttempts: MAX_ATTEMPTS }),
+    fetchViaUnblocker(branch, { maxAttempts: MAX_ATTEMPTS }),
+    fetchViaUnblocker(specials, { maxAttempts: 1 }).catch(() => ({ specials: [] })),
   ]);
 
   return normalize(store, retailerData, branchData, specialsResult);
@@ -262,8 +272,8 @@ app.use((req, res, next) => {
   if (req.get('x-proxy-key') !== PROXY_API_KEY) {
     return res.status(401).json({ error: 'unauthorized' });
   }
-  if (!SCRAPINGBEE_API_KEY) {
-    return res.status(500).json({ error: 'SCRAPINGBEE_API_KEY is not configured on the server' });
+  if (!SCRAPERAPI_API_KEY) {
+    return res.status(500).json({ error: 'SCRAPERAPI_API_KEY is not configured on the server' });
   }
   next();
 });
@@ -280,16 +290,9 @@ app.get('/debug', async (req, res) => {
   const urls = buildUrls(cfg, query, 2);
   const out = {};
   for (const [name, target] of Object.entries(urls)) {
-    const bee = new URL(SCRAPINGBEE_ENDPOINT);
-    bee.searchParams.set('api_key', SCRAPINGBEE_API_KEY);
-    bee.searchParams.set('url', target);
-    bee.searchParams.set('render_js', 'true');
-    bee.searchParams.set('premium_proxy', 'true');
-    bee.searchParams.set('country_code', 'us');
-    bee.searchParams.set('block_resources', 'false');
     const t0 = Date.now();
     try {
-      const r = await fetch(bee.toString());
+      const r = await fetch(scraperApiUrl(target));
       const text = await r.text();
       let total = null;
       let count = null;
@@ -348,7 +351,7 @@ if (require.main === module) {
     // eslint-disable-next-line no-console
     console.log(`SelfPoint proxy (unblocker) listening on :${PORT}`);
     if (!PROXY_API_KEY) console.warn('WARNING: PROXY_API_KEY is not set.');
-    if (!SCRAPINGBEE_API_KEY) console.warn('WARNING: SCRAPINGBEE_API_KEY is not set.');
+    if (!SCRAPERAPI_API_KEY) console.warn('WARNING: SCRAPERAPI_API_KEY is not set.');
   });
 }
 
